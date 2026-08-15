@@ -1,0 +1,178 @@
+name: 监控寻人吧新帖
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 获取仓库文件
+        uses: actions/checkout@v4
+
+      - name: 检查寻人吧
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          import json
+          import urllib.request
+          import urllib.parse
+          import subprocess
+          from html.parser import HTMLParser
+
+          FORUM = "寻人"
+          PAGE = "https://tieba.baidu.com/f?kw=" + urllib.parse.quote(FORUM)
+
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.links = []
+                  self.current_href = None
+                  self.current_text = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "a":
+                      d = dict(attrs)
+                      href = d.get("href", "")
+                      if "/p/" in href:
+                          self.current_href = href
+                          self.current_text = []
+
+              def handle_data(self, data):
+                  if self.current_href:
+                      self.current_text.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag == "a" and self.current_href:
+                      title = "".join(self.current_text).strip()
+                      self.links.append((self.current_href, title))
+                      self.current_href = None
+                      self.current_text = []
+
+          req = urllib.request.Request(
+              PAGE,
+              headers={
+                  "User-Agent": "Mozilla/5.0"
+              }
+          )
+
+          with urllib.request.urlopen(req, timeout=20) as r:
+              html = r.read().decode("utf-8", errors="ignore")
+
+          parser = Parser()
+          parser.feed(html)
+
+          posts = []
+          seen_urls = set()
+
+          for href, title in parser.links:
+              m = re.search(r"/p/(\d+)", href)
+              if not m:
+                  continue
+
+              pid = m.group(1)
+              url = "https://tieba.baidu.com/p/" + pid
+
+              if url in seen_urls:
+                  continue
+
+              seen_urls.add(url)
+
+              if not title:
+                  title = "贴吧新帖"
+
+              posts.append({
+                  "id": pid,
+                  "title": title[:100],
+                  "url": url
+              })
+
+          posts = posts[:30]
+
+          state_file = "seen_posts.json"
+
+          if os.path.exists(state_file):
+              try:
+                  with open(state_file, "r", encoding="utf-8") as f:
+                      seen = set(json.load(f))
+              except:
+                  seen = set()
+          else:
+              seen = set()
+
+          # 第一次运行只建立基准，不发送大量历史帖子通知
+          if not os.path.exists(state_file):
+              with open(state_file, "w", encoding="utf-8") as f:
+                  json.dump([p["id"] for p in posts], f, ensure_ascii=False)
+
+              print("首次运行：已建立历史帖子基准。")
+              raise SystemExit(0)
+
+          new_posts = [p for p in posts if p["id"] not in seen]
+
+          for p in new_posts:
+              data = json.dumps({
+                  "title": "寻人吧新帖：" + p["title"],
+                  "body": (
+                      "检测到百度贴吧「寻人吧」新帖子。\n\n"
+                      "标题："
+                      + p["title"]
+                      + "\n\n帖子链接："
+                      + p["url"]
+                  )
+              }, ensure_ascii=False).encode("utf-8")
+
+              req2 = urllib.request.Request(
+                  "https://api.github.com/repos/"
+                  + os.environ["GITHUB_REPOSITORY"]
+                  + "/issues",
+                  data=data,
+                  method="POST",
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json"
+                  }
+              )
+
+              try:
+                  urllib.request.urlopen(req2, timeout=20)
+                  print("已创建通知：" + p["title"])
+              except Exception as e:
+                  print("创建通知失败：", e)
+
+          updated = list(seen | {p["id"] for p in posts})
+
+          with open(state_file, "w", encoding="utf-8") as f:
+              json.dump(updated[-500:], f, ensure_ascii=False)
+
+          subprocess.run(["git", "config", "user.name", "github-actions[bot]"])
+          subprocess.run([
+              "git", "config", "user.email",
+              "41898282+github-actions[bot]@users.noreply.github.com"
+          ])
+
+          subprocess.run(["git", "add", state_file])
+
+          result = subprocess.run(
+              ["git", "diff", "--cached", "--quiet"]
+          )
+
+          if result.returncode != 0:
+              subprocess.run([
+                  "git", "commit", "-m", "更新寻人吧监控记录"
+              ])
+              subprocess.run(["git", "push"])
+
+          print("本次检查完成。")
+          PY
